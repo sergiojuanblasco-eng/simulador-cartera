@@ -5,6 +5,7 @@ import { CLASE_LABEL, TIPO_LABEL, vehiculoOf } from '@kartera/core';
 import { claseOf, detectClase, isClase } from '@/lib/asset-class';
 import { PriceChart, ValueChart } from '@/components/charts';
 import { DeleteTxButton } from '@/components/delete-tx';
+import { EditTxLink } from '@/components/edit-tx-link';
 import { EditAssetCard } from '@/components/edit-asset';
 import { detectCrypto } from '@/lib/crypto';
 import { Card, H2, PageHeader, Stat } from '@/components/ui';
@@ -113,6 +114,7 @@ export default async function FichaPage({ params }: { params: Promise<{ id: stri
                 <span className="text-sm font-semibold tabular">{eur(Number(t.importe), 2)}</span>
                 <span className="text-xs text-muted">{fechaCorta(t.fecha)} · {t.tipo === 'comision' && Number(t.cantidad) === 0 ? (t.notas ?? 'Cobrada en efectivo') : `${qty(Number(t.cantidad))} part.`}{Number(t.comision) > 0 ? ` · comisión ${eur(Number(t.comision), 2)}` : ''}</span>
               </div>
+              <EditTxLink id={t.id} />
               <DeleteTxButton id={t.id} grouped={!!t.grupo_id} />
             </li>
           ))}

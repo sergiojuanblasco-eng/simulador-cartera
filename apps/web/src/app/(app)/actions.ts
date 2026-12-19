@@ -10,6 +10,7 @@ import { hoyMadrid, numEs } from '@/lib/format';
 import { ensureAccount, ensureHolding, positionOf, priceOn, resolveAsset } from '@/lib/movements';
 import { marketTargetFor, relinkAsset } from '@/lib/market/asset-fix';
 import { ensureGlobalAsset, syncAssetPrices } from '@/lib/market/ingest';
+import { resolveLeg, type LegInput } from '@/lib/trade-leg';
 import { coingeckoSearch, eodhdSearch, yahooSearch } from '@/lib/market/providers';
 
 export interface ActionResult<T = undefined> {
@@ -190,6 +191,11 @@ export async function addMovement(input: MovementInput): Promise<ActionResult<{ 
   }
 }
 
+export interface RebalanceLeg extends LegInput {
+  /** Comisión de esa operación (solo en «venta y compra»). */
+  comision?: number | null;
+}
+
 export interface RebalanceInput {
   fromHoldingId: string;
   toHoldingId?: string | null;
@@ -197,26 +203,31 @@ export interface RebalanceInput {
   /** Cartera de destino cuando el producto es nuevo; si se omite, la misma que el origen. */
   toPortfolioId?: string | null;
   broker?: string | null;
-  importe: number;
   fecha: string;
   modo: 'traspaso' | 'venta';
+  /** Lo que sale del producto de origen: importe, participaciones y/o precio (basta con dos). */
+  salida: RebalanceLeg;
+  /** Lo que entra en el de destino. En un traspaso el importe es el de la salida. */
+  entrada: RebalanceLeg;
 }
 
 export async function rebalance(input: RebalanceInput): Promise<ActionResult> {
   const { supabase, user } = await requireUser();
   if (!validDate(input.fecha)) return fail('La fecha no es válida.');
-  if (!(input.importe > 0)) return fail('Indica un importe mayor que cero.');
 
   try {
-    const { data: from } = await supabase.from('holdings').select('id, asset_id, portfolio_id, account_id').eq('id', input.fromHoldingId).single();
+    const { data: from } = await supabase.from('holdings').select('id, asset_id, portfolio_id, account_id, asset:assets (nombre)').eq('id', input.fromHoldingId).single();
     if (!from) return fail('El producto de origen no existe.');
+    const fromNombre = (from.asset as unknown as { nombre: string } | null)?.nombre ?? 'el producto de origen';
 
     let toHoldingId = input.toHoldingId ?? null;
     let toAssetId: string;
+    let toNombre = 'el producto de destino';
     if (toHoldingId) {
-      const { data: to } = await supabase.from('holdings').select('id, asset_id').eq('id', toHoldingId).single();
+      const { data: to } = await supabase.from('holdings').select('id, asset_id, asset:assets (nombre)').eq('id', toHoldingId).single();
       if (!to) return fail('El producto de destino no existe.');
       toAssetId = to.asset_id;
+      toNombre = (to.asset as unknown as { nombre: string } | null)?.nombre ?? toNombre;
     } else {
       if (!input.toAsset) return fail('Elige el producto de destino.');
       // El destino puede estar en otra cartera (p. ej. de medio plazo a largo plazo)
@@ -227,32 +238,45 @@ export async function rebalance(input: RebalanceInput): Promise<ActionResult> {
         toPortfolio = pf.id;
       }
       toAssetId = await resolveAsset(supabase, user.id, input.toAsset);
+      toNombre = input.toAsset.nombre;
       const accountId = input.broker ? await ensureAccount(supabase, input.broker) : from.account_id;
       toHoldingId = await ensureHolding(supabase, toPortfolio, accountId, toAssetId);
     }
     if (toHoldingId === from.id) return fail('El origen y el destino son el mismo producto.');
     if (await anyAnotado(supabase, [from.id, toHoldingId])) return fail(SALDOS_MSG);
 
+    // Precio de mercado solo si hace falta para completar lo que no se ha escrito
     const pFrom = await priceOn(supabase, from.asset_id, input.fecha);
     const pTo = await priceOn(supabase, toAssetId, input.fecha);
-    if (!pFrom || !pTo) return fail('No tenemos el precio de ese día de alguno de los dos productos.');
 
+    const sale = resolveLeg(input.salida, pFrom, fromNombre);
+    if (typeof sale === 'string') return fail(sale);
+    // En un traspaso el dinero que sale es el que entra; solo cambian las participaciones
+    const buy = resolveLeg(
+      input.modo === 'traspaso' ? { importe: sale.importe, cantidad: input.entrada.cantidad, precio: input.entrada.precio } : input.entrada,
+      pTo, toNombre,
+    );
+    if (typeof buy === 'string') return fail(buy);
+
+    // Solo se comprueba lo que de verdad hay: las participaciones, no el valor (que depende del precio del día)
     const pos = await positionOf(supabase, from.id);
-    let qFrom = input.importe / pFrom;
-    if (qFrom > pos * 1.01 + 1e-9) return fail('No hay suficiente dinero en el producto de origen.');
+    let qFrom = sale.cantidad;
+    if (qFrom > pos * 1.01 + 1e-9) {
+      return fail(`En ${fromNombre} solo tienes ${numEs(pos, 4)} participaciones y intentas sacar ${numEs(qFrom, 4)}. Ajusta las participaciones o el precio.`);
+    }
     qFrom = Math.min(qFrom, pos);
-    const qTo = input.importe / pTo;
     const grupo = crypto.randomUUID();
-    const imp = Math.round(input.importe * 100) / 100;
+    const feeOut = input.modo === 'venta' ? Math.max(0, input.salida.comision ?? 0) : 0;
+    const feeIn = input.modo === 'venta' ? Math.max(0, input.entrada.comision ?? 0) : 0;
 
     const rows = input.modo === 'traspaso'
       ? [
-          { holding_id: from.id, tipo: 'traspaso_salida', fecha: input.fecha, cantidad: qFrom, precio: pFrom, importe: imp, grupo_id: grupo },
-          { holding_id: toHoldingId, tipo: 'traspaso_entrada', fecha: input.fecha, cantidad: qTo, precio: pTo, importe: imp, grupo_id: grupo },
+          { holding_id: from.id, tipo: 'traspaso_salida', fecha: input.fecha, cantidad: qFrom, precio: sale.precio, importe: sale.importe, comision: 0, grupo_id: grupo },
+          { holding_id: toHoldingId, tipo: 'traspaso_entrada', fecha: input.fecha, cantidad: buy.cantidad, precio: buy.precio, importe: buy.importe, comision: 0, grupo_id: grupo },
         ]
       : [
-          { holding_id: from.id, tipo: 'venta', fecha: input.fecha, cantidad: qFrom, precio: pFrom, importe: imp, grupo_id: grupo },
-          { holding_id: toHoldingId, tipo: 'compra', fecha: input.fecha, cantidad: qTo, precio: pTo, importe: imp, grupo_id: grupo },
+          { holding_id: from.id, tipo: 'venta', fecha: input.fecha, cantidad: qFrom, precio: sale.precio, importe: sale.importe, comision: Math.round(feeOut * 100) / 100, grupo_id: grupo },
+          { holding_id: toHoldingId, tipo: 'compra', fecha: input.fecha, cantidad: buy.cantidad, precio: buy.precio, importe: buy.importe, comision: Math.round(feeIn * 100) / 100, grupo_id: grupo },
         ];
     const { error } = await supabase.from('transactions').insert(
       rows.map((r) => ({ ...r, cantidad: Number(r.cantidad.toFixed(10)), precio: Number(r.precio.toFixed(8)) })),
@@ -260,6 +284,132 @@ export async function rebalance(input: RebalanceInput): Promise<ActionResult> {
     if (error) return fail('No se pudo guardar el rebalanceo.');
     refresh();
     revalidatePath('/carteras', 'layout');
+    return { ok: true };
+  } catch (e) {
+    return fail((e as Error).message || 'Algo ha fallado.');
+  }
+}
+
+// ============================================================================ Editar movimientos
+
+export interface EditLegInput extends LegInput {
+  id: string;
+  comision?: number | null;
+  notas?: string | null;
+}
+
+const ADDS: Record<string, number> = { compra: 1, traspaso_entrada: 1, venta: -1, traspaso_salida: -1, comision: -1 };
+
+/** Participaciones acumuladas más bajas de una posición, con las operaciones ya ordenadas. */
+function lowestBalance(rows: { tipo: string; fecha: string; cantidad: number; id: string }[]): number {
+  // Dentro del mismo día, primero lo que suma (así una compra y una venta del mismo día no dan negativo)
+  const sorted = [...rows].sort((a, b) => (a.fecha === b.fecha ? (ADDS[b.tipo] ?? 0) - (ADDS[a.tipo] ?? 0) : a.fecha < b.fecha ? -1 : 1));
+  let acc = 0;
+  let min = 0;
+  for (const r of sorted) {
+    acc += (ADDS[r.tipo] ?? 0) * r.cantidad;
+    if (acc < min) min = acc;
+  }
+  return min;
+}
+
+/**
+ * Edita un movimiento (o los dos de un traspaso o rebalanceo): fecha, importe, participaciones, precio,
+ * comisión y notas. El producto no cambia: si te equivocaste de producto, bórralo y vuelve a registrarlo.
+ */
+export async function updateTransaction(input: { fecha: string; legs: EditLegInput[] }): Promise<ActionResult> {
+  const { supabase } = await requireUser();
+  if (!validDate(input.fecha)) return fail('La fecha no es válida.');
+  if (input.legs.length === 0 || input.legs.length > 2) return fail('Movimiento no válido.');
+
+  try {
+    const ids = input.legs.map((l) => l.id);
+    const { data: found } = await supabase.from('transactions').select('*').in('id', ids);
+    const olds = new Map((found ?? []).map((t) => [t.id as string, t]));
+    if (olds.size !== ids.length) return fail('Ese movimiento ya no existe.');
+
+    // Si es un traspaso o un rebalanceo hay que editar las dos patas a la vez
+    const grupos = new Set([...olds.values()].map((t) => t.grupo_id).filter(Boolean) as string[]);
+    for (const g of grupos) {
+      const { count } = await supabase.from('transactions').select('id', { count: 'exact', head: true }).eq('grupo_id', g);
+      if (count !== ids.length) return fail('Este movimiento tiene una pareja (traspaso o rebalanceo): edita las dos partes juntas.');
+    }
+
+    const holdingIds = [...new Set([...olds.values()].map((t) => t.holding_id as string))];
+    const { data: hs } = await supabase.from('holdings').select('id, asset_id, asset:assets (nombre)').in('id', holdingIds);
+    const holdingInfo = new Map((hs ?? []).map((h) => [h.id as string, { assetId: h.asset_id as string, nombre: (h.asset as unknown as { nombre: string } | null)?.nombre ?? 'el producto' }]));
+
+    // La salida se resuelve antes que la entrada (en un traspaso la entrada hereda su importe)
+    const legs = input.legs.map((l) => ({ ...l, old: olds.get(l.id)! }))
+      .sort((x, y) => (x.old.tipo === 'traspaso_salida' || x.old.tipo === 'venta' ? 0 : 1) - (y.old.tipo === 'traspaso_salida' || y.old.tipo === 'venta' ? 0 : 1));
+    const esTraspaso = legs.length === 2 && legs.every((l) => String(l.old.tipo).startsWith('traspaso_'));
+    let importeSalida: number | null = null;
+
+    const updates: { id: string; patch: Record<string, unknown>; holdingId: string; tipo: string; cantidad: number }[] = [];
+    for (const l of legs) {
+      const old = l.old;
+      const tipo = old.tipo as string;
+      const info = holdingInfo.get(old.holding_id as string);
+      if (!info) return fail('Falta un producto de este movimiento.');
+      const notas = l.notas === undefined ? old.notas : ((l.notas ?? '').trim().slice(0, 500) || null);
+      const patch: Record<string, unknown> = { fecha: input.fecha, notas };
+
+      if (tipo === 'compra' || tipo === 'venta' || tipo.startsWith('traspaso_')) {
+        let leg: LegInput = l;
+        if (esTraspaso && tipo === 'traspaso_entrada' && importeSalida) {
+          // El dinero que entra es el que salió: solo se editan las participaciones o el precio
+          leg = { importe: importeSalida, cantidad: l.cantidad, precio: l.precio };
+        }
+        const market = await priceOn(supabase, info.assetId, input.fecha);
+        const r = resolveLeg(leg, market, info.nombre);
+        if (typeof r === 'string') return fail(r);
+        if (tipo === 'traspaso_salida') importeSalida = r.importe;
+        patch.importe = r.importe;
+        patch.cantidad = Number(r.cantidad.toFixed(10));
+        patch.precio = Number(r.precio.toFixed(8));
+        patch.comision = tipo === 'compra' || tipo === 'venta' ? Math.round(Math.max(0, l.comision ?? Number(old.comision)) * 100) / 100 : 0;
+      } else {
+        // Dividendo o comisión: importe y fecha (y las participaciones, si la comisión se cobró vendiendo)
+        const imp = l.importe ?? Number(old.importe);
+        if (!(imp > 0) || imp > 1e10) return fail('Indica un importe mayor que cero.');
+        patch.importe = Math.round(imp * 100) / 100;
+        if (tipo === 'comision' && Number(old.cantidad) > 0 && l.cantidad && l.cantidad > 0) patch.cantidad = Number(l.cantidad.toFixed(10));
+      }
+      const cantidad = Number((patch.cantidad as number | undefined) ?? old.cantidad);
+      updates.push({ id: l.id, patch, holdingId: old.holding_id as string, tipo, cantidad });
+    }
+
+    // No dejar una posición en negativo (más participaciones vendidas que compradas)
+    for (const hid of holdingIds) {
+      const { data: rows } = await supabase.from('transactions').select('id, tipo, fecha, cantidad').eq('holding_id', hid);
+      const before = (rows ?? []).map((r) => ({ id: r.id as string, tipo: r.tipo as string, fecha: r.fecha as string, cantidad: Number(r.cantidad) }));
+      const after = before.map((r) => {
+        const u = updates.find((x) => x.id === r.id);
+        return u ? { ...r, fecha: input.fecha, cantidad: u.cantidad } : r;
+      });
+      const min = lowestBalance(after);
+      if (min < -1e-6 && min < lowestBalance(before) - 1e-6) {
+        const nombre = holdingInfo.get(hid)?.nombre ?? 'el producto';
+        return fail(`Con este cambio, en ${nombre} habría vendido o traspasado más participaciones de las que tenías (te faltarían ${numEs(-min, 4)}).`);
+      }
+    }
+
+    // Guardar; si la segunda pata falla se deshace la primera
+    const done: string[] = [];
+    for (const u of updates) {
+      const { error } = await supabase.from('transactions').update(u.patch).eq('id', u.id);
+      if (error) {
+        for (const id of done) {
+          const o = olds.get(id)!;
+          await supabase.from('transactions').update({
+            fecha: o.fecha, cantidad: o.cantidad, precio: o.precio, importe: o.importe, comision: o.comision, notas: o.notas,
+          }).eq('id', id);
+        }
+        return fail('No se pudo guardar el cambio.');
+      }
+      done.push(u.id);
+    }
+    revalidatePath('/', 'layout');
     return { ok: true };
   } catch (e) {
     return fail((e as Error).message || 'Algo ha fallado.');

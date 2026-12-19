@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import { DeleteTxButton } from '@/components/delete-tx';
+import { EditTxLink } from '@/components/edit-tx-link';
 import { Card, LinkButton, PageHeader } from '@/components/ui';
 import { requireUser } from '@/lib/auth';
 import { loadUserData } from '@/lib/data';
@@ -32,6 +33,7 @@ export default async function MovimientosPage() {
                   <span className="text-xs text-muted">{fechaCorta(t.fecha)} · {h ? ps.get(h.portfolio_id) : ''} · {t.tipo === 'comision' && Number(t.cantidad) === 0 ? (t.notas ?? 'Cobrada en efectivo') : `${qty(Number(t.cantidad))} part.`}</span>
                 </div>
                 <span className="font-semibold tabular">{eur(Number(t.importe), 2)}</span>
+                <EditTxLink id={t.id} />
                 <DeleteTxButton id={t.id} grouped={!!t.grupo_id} />
               </li>
             );
