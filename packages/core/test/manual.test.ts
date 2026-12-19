@@ -170,3 +170,35 @@ describe('comisiones fijas', () => {
     expect(r.positions.find((p) => p.holdingId === 'SAB')!.cantidad).toBe(300);
   });
 });
+
+describe('rebalanceo entre carteras', () => {
+  it('un traspaso de una cartera a otra: el total no cambia y cada cartera ajusta lo aportado', () => {
+    const base = {
+      holdings: [H('MED', { portfolioId: 'P-MED' }), H('LP', { portfolioId: 'P-LP' })],
+      txs: [
+        T({ holdingId: 'MED', tipo: 'compra', fecha: '2026-01-10', cantidad: 100, importe: 1000 }),
+        // Pasa 500 € de la cartera de medio plazo a la de largo plazo (mismo grupo)
+        T({ holdingId: 'MED', tipo: 'traspaso_salida', fecha: '2026-03-10', cantidad: 50, importe: 500, grupoId: 'G1' }),
+        T({ holdingId: 'LP', tipo: 'traspaso_entrada', fecha: '2026-03-10', cantidad: 25, importe: 500, grupoId: 'G1' }),
+      ],
+      prices: {
+        'asset-MED': [{ fecha: '2026-01-10', precio: 10 }, { fecha: '2026-03-10', precio: 10 }],
+        'asset-LP': [{ fecha: '2026-03-10', precio: 20 }],
+      },
+      today: '2026-03-20',
+    };
+    const total = computePortfolio(base);
+    expect(total.metrics.aportado).toBe(1000);
+    expect(total.metrics.valor).toBe(1000);
+
+    const med = computePortfolio({ ...base, scope: ['MED'] });
+    expect(med.metrics.aportado).toBe(500);
+    expect(med.metrics.valor).toBe(500);
+
+    const lp = computePortfolio({ ...base, scope: ['LP'] });
+    expect(lp.metrics.aportado).toBe(500);
+    expect(lp.metrics.valor).toBe(500);
+    // El coste original viaja con el dinero
+    expect(lp.positions[0]).toMatchObject({ coste: 500, ganancia: 0 });
+  });
+});

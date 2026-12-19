@@ -194,6 +194,8 @@ export interface RebalanceInput {
   fromHoldingId: string;
   toHoldingId?: string | null;
   toAsset?: AssetChoice | null;
+  /** Cartera de destino cuando el producto es nuevo; si se omite, la misma que el origen. */
+  toPortfolioId?: string | null;
   broker?: string | null;
   importe: number;
   fecha: string;
@@ -217,9 +219,16 @@ export async function rebalance(input: RebalanceInput): Promise<ActionResult> {
       toAssetId = to.asset_id;
     } else {
       if (!input.toAsset) return fail('Elige el producto de destino.');
+      // El destino puede estar en otra cartera (p. ej. de medio plazo a largo plazo)
+      let toPortfolio = from.portfolio_id;
+      if (input.toPortfolioId && input.toPortfolioId !== from.portfolio_id) {
+        const { data: pf } = await supabase.from('portfolios').select('id').eq('id', input.toPortfolioId).maybeSingle();
+        if (!pf) return fail('La cartera de destino no existe.');
+        toPortfolio = pf.id;
+      }
       toAssetId = await resolveAsset(supabase, user.id, input.toAsset);
       const accountId = input.broker ? await ensureAccount(supabase, input.broker) : from.account_id;
-      toHoldingId = await ensureHolding(supabase, from.portfolio_id, accountId, toAssetId);
+      toHoldingId = await ensureHolding(supabase, toPortfolio, accountId, toAssetId);
     }
     if (toHoldingId === from.id) return fail('El origen y el destino son el mismo producto.');
     if (await anyAnotado(supabase, [from.id, toHoldingId])) return fail(SALDOS_MSG);
@@ -250,6 +259,7 @@ export async function rebalance(input: RebalanceInput): Promise<ActionResult> {
     );
     if (error) return fail('No se pudo guardar el rebalanceo.');
     refresh();
+    revalidatePath('/carteras', 'layout');
     return { ok: true };
   } catch (e) {
     return fail((e as Error).message || 'Algo ha fallado.');

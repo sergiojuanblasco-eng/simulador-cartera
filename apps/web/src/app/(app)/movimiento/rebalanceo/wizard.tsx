@@ -14,6 +14,8 @@ const OTHER = '__otro__';
 export function RebalanceWizard({ data }: { data: WizardData }) {
   const [step, setStep] = useState(1);
   const [portfolio, setPortfolio] = useState<string | null>(data.portfolios.length === 1 ? data.portfolios[0]!.id : null);
+  // Cartera de destino: por defecto, la misma que el origen
+  const [destPortfolio, setDestPortfolio] = useState<string | null>(null);
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [asset, setAsset] = useState<AssetChoice | null>(null);
@@ -27,11 +29,18 @@ export function RebalanceWizard({ data }: { data: WizardData }) {
   const inPortfolio = data.holdings.filter((h) => h.portfolioId === portfolio);
   const withBalance = inPortfolio.filter((h) => h.cantidad > 1e-9);
   const portfolioName = data.portfolios.find((p) => p.id === portfolio)?.nombre ?? '';
+  const dest = destPortfolio ?? portfolio;
+  const destName = data.portfolios.find((p) => p.id === dest)?.nombre ?? '';
+  const entreCarteras = !!dest && dest !== portfolio;
+  const inDest = data.holdings.filter((h) => h.portfolioId === dest);
   const fromH = data.holdings.find((h) => h.id === from);
 
   if (done) {
-    return <Done title="Rebalanceo registrado" text={`Tu capital aportado no cambia: solo se ha movido dinero dentro de ${portfolioName}.`}
-      onAgain={() => { setStep(1); setFrom(''); setTo(''); setAsset(null); setImporte(''); setDone(false); }} />;
+    return <Done title="Rebalanceo registrado"
+      text={entreCarteras
+        ? `Tu patrimonio total no cambia. El dinero ha pasado de ${portfolioName} a ${destName}: lo aportado de cada cartera se ajusta.`
+        : `Tu capital aportado no cambia: solo se ha movido dinero dentro de ${portfolioName}.`}
+      onAgain={() => { setStep(1); setFrom(''); setTo(''); setAsset(null); setImporte(''); setDestPortfolio(null); setDone(false); }} />;
   }
 
   return (
@@ -40,12 +49,14 @@ export function RebalanceWizard({ data }: { data: WizardData }) {
 
       {step === 1 ? (
         <>
-          <StepTitle title="¿En qué cartera?" sub="¿Dentro de qué cartera reequilibras?" />
-          <PortfolioList portfolios={data.portfolios} holdings={data.holdings} value={portfolio} onChange={(id) => { setPortfolio(id); setFrom(''); setTo(''); }} />
+          <StepTitle title="¿De qué cartera sale el dinero?" sub="Después podrás elegir si se queda en esta cartera o pasa a otra." />
+          <PortfolioList portfolios={data.portfolios} holdings={data.holdings} value={portfolio} onChange={(id) => { setPortfolio(id); setDestPortfolio(null); setFrom(''); setTo(''); setAsset(null); }} />
         </>
       ) : (
         <>
-          <StepTitle title="Mover dinero" sub={<>Dentro de <strong className="text-ink">{portfolioName}</strong>. No cuenta como aportación nueva.</>} />
+          <StepTitle title="Mover dinero" sub={entreCarteras
+            ? <>De <strong className="text-ink">{portfolioName}</strong> a <strong className="text-ink">{destName}</strong>. Tu patrimonio total no cambia, pero sí lo aportado a cada cartera.</>
+            : <>Dentro de <strong className="text-ink">{portfolioName}</strong>. No cuenta como aportación nueva.</>} />
           {withBalance.length === 0 ? <Alert tone="info">Esta cartera no tiene productos con saldo.</Alert> : null}
           <Field label="Desde" htmlFor="desde">
             <Select id="desde" value={from} onChange={(e) => setFrom(e.target.value)}>
@@ -53,10 +64,17 @@ export function RebalanceWizard({ data }: { data: WizardData }) {
               {withBalance.map((h) => <option key={h.id} value={h.id}>{h.nombre} · {eur(h.valor)}</option>)}
             </Select>
           </Field>
+          {data.portfolios.length > 1 ? (
+            <Field label="Hacia la cartera" htmlFor="cartera-destino">
+              <Select id="cartera-destino" value={dest ?? ''} onChange={(e) => { setDestPortfolio(e.target.value === portfolio ? null : e.target.value); setTo(''); setAsset(null); }}>
+                {data.portfolios.map((p) => <option key={p.id} value={p.id}>{p.id === portfolio ? `${p.nombre} (la misma)` : p.nombre}</option>)}
+              </Select>
+            </Field>
+          ) : null}
           <Field label="Hacia" htmlFor="hacia">
             <Select id="hacia" value={to} onChange={(e) => { setTo(e.target.value); if (e.target.value !== OTHER) setAsset(null); }}>
               <option value="">Elige un producto…</option>
-              {inPortfolio.filter((h) => h.id !== from).map((h) => <option key={h.id} value={h.id}>{h.nombre}</option>)}
+              {inDest.filter((h) => h.id !== from).map((h) => <option key={h.id} value={h.id}>{h.nombre}</option>)}
               <option value={OTHER}>+ Otro producto…</option>
             </Select>
           </Field>
@@ -73,6 +91,7 @@ export function RebalanceWizard({ data }: { data: WizardData }) {
               {modo === 'traspaso'
                 ? 'Traspaso: en España los traspasos entre fondos no tributan; se mantiene la fecha y el coste de compra original.'
                 : 'Venta y compra: se registra una venta (con su ganancia o pérdida) y una compra nueva por el mismo importe.'}
+              {entreCarteras ? ' Solo cambia la cartera a la que pertenece el dinero.' : ''}
             </p>
           </div>
         </>
@@ -89,6 +108,7 @@ export function RebalanceWizard({ data }: { data: WizardData }) {
             start(async () => {
               const r = await rebalance({
                 fromHoldingId: from, toHoldingId: to === OTHER ? null : to, toAsset: to === OTHER ? asset : null,
+                toPortfolioId: to === OTHER ? dest : null,
                 importe: imp, fecha, modo,
               });
               if (r.ok) setDone(true); else setError(r.error ?? 'Algo ha fallado.');
